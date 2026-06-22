@@ -7,40 +7,29 @@
 //   GET  /authorize     -> pantalla de consentimiento + emisión de authorization code
 //   POST /authorize     -> procesa el login/consentimiento del usuario
 //   POST /token          -> intercambia code por access_token (o refresca con refresh_token)
-//
-// Nota sobre la spec MCP actual: la Dynamic Client Registration (RFC 7591) está
-// "deprecated pero retenida por compatibilidad" en favor de Client ID Metadata
-// Documents (CIMD). Igual la implementamos porque Claude/ChatGPT y la mayoría
-// de clientes MCP en producción hoy todavía la usan ampliamente.
 
 const express = require('express');
 const jwt = require('jsonwebtoken');
-const { clients, authorizationCodes, refreshTokens, users, isExpired } = require('./store');
+const Client = require('../models/Client');
+const AuthorizationCode = require('../models/AuthorizationCode');
+const RefreshToken = require('../models/RefreshToken');
+const User = require('../models/User');
 const { verifyPKCE, generateRandomToken } = require('./pkce');
 
 const router = express.Router();
 
-// --- Configuración ---
-// EN PRODUCCIÓN: guarda esto en variables de entorno, nunca hardcodeado.
 const JWT_SECRET = process.env.JWT_SECRET || 'CAMBIA_ESTO_EN_PRODUCCION_' + generateRandomToken(16);
-const ISSUER = process.env.OAUTH_ISSUER || 'http://localhost:3000';
-const ACCESS_TOKEN_TTL = 60 * 60; // 1 hora, en segundos
-const AUTH_CODE_TTL_MS = 60 * 1000; // 60 segundos (los codes deben vivir poco)
+const ISSUER = process.env.OAUTH_ISSUER || process.env.PUBLIC_BASE_URL || 'http://localhost:3000';
+const ACCESS_TOKEN_TTL = 60 * 60;     // 1 hora, en segundos
+const AUTH_CODE_TTL_MS = 60 * 1000;   // 60 segundos
 
-// Usuario demo. En un sistema real esto vendría de tu base de usuarios.
-users.set('demo-user', { id: 'demo-user', username: 'demo', password: 'demo123' });
-
-express.json();
 router.use(express.urlencoded({ extended: true }));
 router.use(express.json());
 
 // ---------------------------------------------------------------------------
 // 1. Dynamic Client Registration (RFC 7591)
-//    Claude/ChatGPT llaman esto automáticamente la primera vez que se
-//    conectan a tu MCP server, para obtener un client_id sin que tú tengas
-//    que crearlo manualmente.
 // ---------------------------------------------------------------------------
-router.post('/register', (req, res) => {
+router.post('/register', async (req, res) => {
   const { redirect_uris, client_name, token_endpoint_auth_method } = req.body;
 
   if (!Array.isArray(redirect_uris) || redirect_uris.length === 0) {
@@ -51,24 +40,18 @@ router.post('/register', (req, res) => {
   }
 
   const client_id = generateRandomToken(16);
-  // Como es un cliente "público" (corre en el dispositivo del usuario, ej. Claude
-  // Desktop), normalmente NO se le asigna client_secret. Si quieres soportar
-  // clientes confidenciales, genera uno aquí y exígelo en /token.
   const isPublicClient = token_endpoint_auth_method === 'none';
 
-  const client = {
-    client_id,
+  const client = await Client.create({
+    client_Id: client_id,
     client_secret: isPublicClient ? null : generateRandomToken(32),
     redirect_uris,
     client_name: client_name || 'Cliente sin nombre',
     token_endpoint_auth_method: isPublicClient ? 'none' : 'client_secret_post',
-    created_at: Date.now(),
-  };
-
-  clients.set(client_id, client);
+  });
 
   res.status(201).json({
-    client_id: client.client_id,
+    client_id: client.client_Id,
     client_secret: client.client_secret || undefined,
     redirect_uris: client.redirect_uris,
     client_name: client.client_name,
@@ -78,10 +61,8 @@ router.post('/register', (req, res) => {
 
 // ---------------------------------------------------------------------------
 // 2. Authorization endpoint
-//    GET: muestra pantalla de login/consentimiento
-//    POST: procesa la decisión del usuario y genera el authorization code
 // ---------------------------------------------------------------------------
-router.get('/authorize', (req, res) => {
+router.get('/authorize', async (req, res) => {
   const {
     client_id,
     redirect_uri,
@@ -90,11 +71,10 @@ router.get('/authorize', (req, res) => {
     code_challenge_method,
     state,
     scope,
-    resource, // RFC 8707 - Resource Indicators, importante en MCP
+    resource,
   } = req.query;
 
-  // Validaciones básicas obligatorias antes de mostrar nada al usuario
-  const client = clients.get(client_id);
+  const client = await Client.findOne({ client_Id: client_id });
   if (!client) {
     return res.status(400).send('client_id inválido');
   }
@@ -105,13 +85,9 @@ router.get('/authorize', (req, res) => {
     return res.status(400).send('Solo se soporta response_type=code');
   }
   if (!code_challenge || code_challenge_method !== 'S256') {
-    // OAuth 2.1 exige PKCE con S256 siempre. Rechazamos 'plain' y ausencia de PKCE.
     return res.status(400).send('PKCE con S256 es obligatorio');
   }
 
-  // Pantalla mínima de login + consentimiento.
-  // EN PRODUCCIÓN: usa tu sistema real de auth (sesiones, cookies, hashing de
-  // password con bcrypt/argon2, etc.) Esto es deliberadamente simple.
   res.send(`
     <html>
       <body style="font-family: sans-serif; max-width: 400px; margin: 60px auto;">
@@ -136,7 +112,7 @@ router.get('/authorize', (req, res) => {
   `);
 });
 
-router.post('/authorize', (req, res) => {
+router.post('/authorize', async (req, res) => {
   const {
     client_id,
     redirect_uri,
@@ -161,20 +137,19 @@ router.post('/authorize', (req, res) => {
     return redirectWithError('access_denied');
   }
 
-  // Verificación de credenciales (demo). Sustituye por tu lógica real.
-  const user = users.get('demo-user');
-  if (!user || user.username !== username || user.password !== password) {
+  const user = await User.findOne({ username });
+  if (!user || user.passwordHash !== password) {
     return redirectWithError('access_denied');
   }
 
-  const client = clients.get(client_id);
+  const client = await Client.findOne({ client_Id: client_id });
   if (!client || !client.redirect_uris.includes(redirect_uri)) {
     return redirectWithError('invalid_request');
   }
 
-  // Generamos el authorization code, de un solo uso y vida muy corta
   const code = generateRandomToken(32);
-  authorizationCodes.set(code, {
+  await AuthorizationCode.create({
+    code,
     client_id,
     redirect_uri,
     code_challenge,
@@ -182,8 +157,7 @@ router.post('/authorize', (req, res) => {
     scope: scope || '',
     resource: resource || '',
     userId: user.id,
-    expiresAt: Date.now() + AUTH_CODE_TTL_MS,
-    used: false,
+    expiresAt: new Date(Date.now() + AUTH_CODE_TTL_MS),
   });
 
   const url = new URL(redirect_uri);
@@ -194,10 +168,8 @@ router.post('/authorize', (req, res) => {
 
 // ---------------------------------------------------------------------------
 // 3. Token endpoint
-//    Intercambia: authorization_code -> access_token + refresh_token
-//    También soporta: refresh_token -> nuevo access_token
 // ---------------------------------------------------------------------------
-router.post('/token', (req, res) => {
+router.post('/token', async (req, res) => {
   const { grant_type } = req.body;
 
   if (grant_type === 'authorization_code') {
@@ -213,35 +185,30 @@ router.post('/token', (req, res) => {
   });
 });
 
-function handleAuthorizationCodeGrant(req, res) {
+async function handleAuthorizationCodeGrant(req, res) {
   const { code, redirect_uri, client_id, code_verifier, resource } = req.body;
 
-  const stored = authorizationCodes.get(code);
+  const stored = await AuthorizationCode.findOne({ code });
 
   if (!stored || stored.used) {
     return res.status(400).json({ error: 'invalid_grant', error_description: 'Code inválido o ya usado' });
   }
-  if (isExpired(stored.expiresAt)) {
-    authorizationCodes.delete(code);
+  if (stored.expiresAt < new Date()) {
+    await AuthorizationCode.deleteOne({ code });
     return res.status(400).json({ error: 'invalid_grant', error_description: 'Code expirado' });
   }
   if (stored.client_id !== client_id || stored.redirect_uri !== redirect_uri) {
     return res.status(400).json({ error: 'invalid_grant', error_description: 'client_id o redirect_uri no coinciden' });
   }
 
-  // Verificación PKCE: esto es lo que impide que un atacante que interceptó
-  // el `code` (ej. vía logs, historial del navegador) pueda canjearlo, porque
-  // no tiene el `code_verifier` original que solo conoce el cliente legítimo.
   const pkceValid = verifyPKCE(code_verifier, stored.code_challenge, stored.code_challenge_method);
   if (!pkceValid) {
     return res.status(400).json({ error: 'invalid_grant', error_description: 'code_verifier inválido' });
   }
 
-  // Marca el code como usado (de un solo uso, RFC 6749 §4.1.2)
-  stored.used = true;
-  authorizationCodes.delete(code);
+  await AuthorizationCode.deleteOne({ code });
 
-  const tokens = issueTokens({
+  const tokens = await issueTokens({
     clientId: client_id,
     userId: stored.userId,
     scope: stored.scope,
@@ -251,19 +218,17 @@ function handleAuthorizationCodeGrant(req, res) {
   res.json(tokens);
 }
 
-function handleRefreshTokenGrant(req, res) {
+async function handleRefreshTokenGrant(req, res) {
   const { refresh_token, client_id, resource } = req.body;
 
-  const stored = refreshTokens.get(refresh_token);
+  const stored = await RefreshToken.findOne({ token: refresh_token });
   if (!stored || stored.client_id !== client_id) {
     return res.status(400).json({ error: 'invalid_grant', error_description: 'refresh_token inválido' });
   }
 
-  // Rotación de refresh tokens: invalidamos el viejo y emitimos uno nuevo.
-  // Esto limita el daño si un refresh_token se filtra.
-  refreshTokens.delete(refresh_token);
+  await RefreshToken.deleteOne({ token: refresh_token });
 
-  const tokens = issueTokens({
+  const tokens = await issueTokens({
     clientId: client_id,
     userId: stored.userId,
     scope: stored.scope,
@@ -273,16 +238,13 @@ function handleRefreshTokenGrant(req, res) {
   res.json(tokens);
 }
 
-function issueTokens({ clientId, userId, scope, resource }) {
-  // El access_token es un JWT firmado. Incluimos `aud` (audience) con el
-  // `resource` para cumplir RFC 8707 — esto es CRÍTICO en MCP: evita que un
-  // token emitido para tu servidor A sea reutilizable contra un servidor B.
+async function issueTokens({ clientId, userId, scope, resource }) {
   const accessToken = jwt.sign(
     {
       sub: userId,
       client_id: clientId,
       scope,
-      aud: resource || ISSUER,
+      aud: (resource || ISSUER).replace(/\/+$/, ''),
     },
     JWT_SECRET,
     {
@@ -292,7 +254,7 @@ function issueTokens({ clientId, userId, scope, resource }) {
   );
 
   const refreshToken = generateRandomToken(32);
-  refreshTokens.set(refreshToken, { client_id: clientId, userId, scope, resource });
+  await RefreshToken.create({ token: refreshToken, client_id: clientId, userId, scope, resource });
 
   return {
     access_token: accessToken,

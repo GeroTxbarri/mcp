@@ -9,6 +9,9 @@
 //  - Rutas del Authorization Server (/register, /authorize, /token)
 //  - Endpoint /mcp protegido por requireBearerAuth, servido por el SDK de MCP
 
+require('dotenv').config();
+const mongoose = require('mongoose');
+
 const express = require('express');
 const { randomUUID } = require('node:crypto');
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
@@ -16,25 +19,32 @@ const { StreamableHTTPServerTransport } = require('@modelcontextprotocol/sdk/ser
 const { isInitializeRequest } = require('@modelcontextprotocol/sdk/types.js');
 const { z } = require('zod');
 
+const cors = require('cors');
 const { router: oauthRouter } = require('./oauth/authorization-server');
 const { requireBearerAuth } = require('./oauth/resource-server');
+const User = require('./models/User');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const BASE_URL = process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}`;
 
+app.use(cors());
 app.use(express.json());
+app.use((req, res, next) => { console.log(req.method, req.url); next(); });
 
 // ---------------------------------------------------------------------------
 // Metadata OAuth (igual que antes)
 // ---------------------------------------------------------------------------
-app.get('/.well-known/oauth-protected-resource', (req, res) => {
+const protectedResourceMetadata = (req, res) => {
   res.json({
-    resource: `${BASE_URL}/mcp`,
+    resource: BASE_URL,
     authorization_servers: [BASE_URL],
     bearer_methods_supported: ['header'],
+    _v: 'NEW',
   });
-});
+};
+
+app.get(/^\/\.well-known\/oauth-protected-resource(\/.*)?$/, protectedResourceMetadata);
 
 app.get('/.well-known/oauth-authorization-server', (req, res) => {
   res.json({
@@ -150,8 +160,25 @@ app.delete('/mcp', requireBearerAuth, async (req, res) => {
   await transport.handleRequest(req, res);
 });
 
-app.listen(PORT, () => {
-  console.log(`MCP server (SDK real) con OAuth corriendo en ${BASE_URL}`);
-  console.log(`  - MCP endpoint (protegido): ${BASE_URL}/mcp`);
-  console.log(`  - Protected Resource Metadata: ${BASE_URL}/.well-known/oauth-protected-resource`);
+async function start() {
+  await mongoose.connect(process.env.MONGODB_URI);
+  console.log('Conectado a MongoDB');
+
+  // Crea el usuario demo si no existe todavía
+  const exists = await User.findOne({ username: 'demo' });
+  if (!exists) {
+    await User.create({ username: 'demo', passwordHash: 'demo123', role: 'doctor' });
+    console.log('Usuario demo creado');
+  }
+
+  app.listen(PORT, () => {
+    console.log(`MCP server (SDK real) con OAuth corriendo en ${BASE_URL}`);
+    console.log(`  - MCP endpoint (protegido): ${BASE_URL}/mcp`);
+    console.log(`  - Protected Resource Metadata: ${BASE_URL}/.well-known/oauth-protected-resource`);
+  });
+}
+
+start().catch((err) => {
+  console.error('Error al iniciar el servidor:', err);
+  process.exit(1);
 });
